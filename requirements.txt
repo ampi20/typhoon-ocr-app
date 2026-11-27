@@ -1,0 +1,8 @@
+streamlit
+typhoon-ocr
+pypdf
+python-docx
+openpyxl
+pandas
+pdf2image
+beautifulsoup4
