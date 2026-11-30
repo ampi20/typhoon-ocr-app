@@ -7,3 +7,4 @@ pandas
 pdf2image
 beautifulsoup4
 pymupdf
+requests
