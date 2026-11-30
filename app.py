@@ -220,3 +220,32 @@ if up_file:
                         st.text_area("ข้อความ", st.session_state["clean_txt"], height=650, label_visibility="collapsed")
                 else:
                     st.markdown('<div style="height:650px;border:1px solid #444;border-radius:8px;padding:16px;color:#aaa;">👈 เลือกหน้าที่ต้องการทางด้านซ้าย แล้วกดปุ่ม <b>เริ่มแปลงข้อความ</b> ด้านบนเพื่อดูผลลัพธ์ตรงนี้</div>', unsafe_allow_html=True)
+    st.divider()
+    view_l, view_r = st.columns(2)
+    with view_l:
+        if is_pdf and total > 1:
+            n1, n2, n3 = st.columns((1, 2, 1))
+            if n1.button("⬅️ ก่อนหน้า", use_container_width=True, disabled=(st.session_state["p_view"] <= 1)):
+                st.session_state["p_view"] -= 1
+                st.rerun()
+            st.session_state["p_view"] = n2.selectbox("ดูหน้า", all_p, index=st.session_state["p_view"] - 1, format_func=lambda x: f"กำลังดู: หน้าที่ {x} / {total}", label_visibility="collapsed")
+            if n3.button("ถัดไป ➡️", use_container_width=True, disabled=(st.session_state["p_view"] >= total)):
+                st.session_state["p_view"] += 1
+                st.rerun()
+
+        try:
+            img_b = f_bytes if not is_pdf else get_pdf_img(f_bytes, st.session_state["p_view"])
+            b64 = base64.b64encode(img_b).decode()
+            st.markdown(f'<div style="height:650px;overflow-y:auto;border:1px solid #444;border-radius:8px;padding:8px;"><img src="data:image/png;base64,{b64}" style="width:100%;height:auto;"></div>', unsafe_allow_html=True)
+        except Exception as e:
+            st.error(f"ไม่สามารถแสดงตัวอย่าง PDF ได้: {e}")
+
+    with view_r:
+        if "raw_res" in st.session_state:
+            t1, t2 = st.tabs(["👁️ ตัวอย่างตารางและเอกสาร", "📋 ข้อความล้วน (คัดลอก)"])
+            with t1:
+                st.markdown(f'<div style="height:650px;overflow-y:auto;border:1px solid #444;border-radius:8px;padding:12px;">{render_rich_html(st.session_state["raw_res"])}</div>', unsafe_allow_html=True)
+            with t2:
+                st.text_area("ข้อความ", st.session_state["clean_txt"], height=650, label_visibility="collapsed")
+        else:
+            st.markdown('<div style="height:650px;border:1px solid #444;border-radius:8px;padding:16px;color:#aaa;">👈 เลือกหน้าที่ต้องการทางด้านซ้าย แล้วกดปุ่ม <b>เริ่มแปลงข้อความ</b> ด้านบนเพื่อดูผลลัพธ์ตรงนี้</div>', unsafe_allow_html=True)
