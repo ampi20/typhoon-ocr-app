@@ -1,5 +1,5 @@
 import os, io, re, html, json, time, base64, tempfile
-import fitz, requests
+import fitz
 import pandas as pd
 import streamlit as st
 from bs4 import BeautifulSoup
@@ -7,6 +7,7 @@ from pypdf import PdfReader
 from docx import Document
 from typhoon_ocr import ocr_document
 
+# ส่วนที่ 1: ไลบรารี + ฟังก์ชันสร้างหน้ากระดาษจำลอง A4 + ไฟล์ส่งออก (Word, Excel, HTML, Text)
 def parse_content(raw_text):
     blocks = []
     for part in re.split(r'(<table.*?>.*?</table>)', raw_text, flags=re.DOTALL | re.IGNORECASE):
@@ -43,6 +44,26 @@ def render_rich_html(results):
         if len(results) > 1: out.append("<hr style='margin:16px 0;border-color:#555'>")
     return "".join(out)
 
+def render_a4_html(results, for_download=False):
+    css = """<style>
+    .a4-wrap{background:#e5e7eb;padding:16px;border-radius:8px}
+    .a4-page{background:#fff;color:#000;width:100%;max-width:794px;min-height:1123px;padding:48px 56px;margin:0 auto 24px auto;box-shadow:0 4px 12px rgba(0,0,0,.25);font-family:'Sarabun',sans-serif;font-size:15px;line-height:1.5;box-sizing:border-box}
+    .a4-page table{width:100%;border-collapse:collapse;margin:10px 0}
+    .a4-page td,.a4-page th{border:1px solid #222;padding:6px 8px;vertical-align:top}
+    .a4-page h1,.a4-page h2,.a4-page h3{margin:8px 0}
+    @media print{.a4-wrap{background:none;padding:0}.a4-page{box-shadow:none;margin:0;page-break-after:always}}
+    </style>"""
+    pages_out = []
+    for p, raw in results.items():
+        clean_body = re.sub(r'^```html\s*|\s*```$', '', raw.strip(), flags=re.IGNORECASE)
+        if "<table" not in clean_body.lower() and "<p" not in clean_body.lower() and "<div" not in clean_body.lower():
+            clean_body = render_rich_html({p: clean_body})
+        pages_out.append(f'<div class="a4-page">{clean_body}</div>')
+    body_html = f'{css}<div class="a4-wrap">{"".join(pages_out)}</div>'
+    if for_download:
+        return f'<!DOCTYPE html><html lang="th"><head><meta charset="utf-8"><title>Typhoon OCR Layout</title><link href="https://googleapis.com" rel="stylesheet"></head><body style="margin:0;background:#e5e7eb">{body_html}</body></html>'
+    return body_html
+
 def create_docx(results):
     doc = Document()
     for p, raw in results.items():
@@ -75,7 +96,7 @@ def create_excel(results):
 def to_clean_text(raw):
     return "\n".join(b["data"] if b["type"] == "text" else "\n".join("\t".join(r) for r in b["data"]) for b in parse_content(raw))
 
-#ส่วนที่ 2: ฟังก์ชันอ่านภาพ PDF + Chat Completions API (typhoon-ocr-preview) + ส่วนเลือกหน้า
+# ส่วนที่ 2: ฟังก์ชันอ่านภาพ PDF + ป๊อปอัปเต็มจอ + ระบบ OCR อัตโนมัติ + ส่วนเลือกหน้า
 def parse_page_range(text, max_p):
     res = set()
     for part in text.split(","):
@@ -93,11 +114,17 @@ def get_pdf_img(pdf_bytes, page_num):
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     return doc.load_page(page_num - 1).get_pixmap(dpi=150).tobytes("png")
 
+@st.dialog("🔍 ดูภาพขนาดเต็มหน้าจอ", width="large")
+def show_fullscreen_img(img_bytes, title_text):
+    st.caption(title_text)
+    fz = st.slider("ปรับขนาดขยาย (%)", min_value=50, max_value=300, value=100, step=25)
+    b64_full = base64.b64encode(img_bytes).decode()
+    st.markdown(f'<div style="height:78vh;overflow:auto;border:1px solid #444;border-radius:8px;padding:8px;text-align:center;"><img src="data:image/png;base64,{b64_full}" style="width:{fz}%;max-width:none;height:auto;"></div>', unsafe_allow_html=True)
+
 def safe_ocr(file_path, api_key, task_type="structure", page_num=1):
     os.environ["TYPHOON_OCR_API_KEY"] = api_key
     img_tmp_path = None
-
-    # แปลงหน้า PDF เป็นไฟล์รูปภาพ PNG ชั่วคราวด้วย fitz (ตัดปัญหาหา Poppler ไม่เจอ 100%)
+    api_task = "structure" if task_type == "layout" else task_type
     if file_path.lower().endswith(".pdf"):
         doc = fitz.open(file_path)
         pix = doc.load_page(page_num - 1).get_pixmap(dpi=180)
@@ -111,7 +138,7 @@ def safe_ocr(file_path, api_key, task_type="structure", page_num=1):
     try:
         for attempt in range(3):
             try:
-                return ocr_document(pdf_or_image_path=target_path, task_type=task_type, page_num=1)
+                return ocr_document(pdf_or_image_path=target_path, task_type=api_task, page_num=1)
             except Exception as e:
                 err_msg = str(e).lower()
                 if attempt < 2 and ("expecting value" in err_msg or "escape" in err_msg or "429" in err_msg or "timeout" in err_msg):
@@ -129,7 +156,15 @@ with st.sidebar:
     try: def_key = st.secrets.get("TYPHOON_OCR_API_KEY", "")
     except Exception: def_key = ""
     api_key = st.text_input("ใส่ Typhoon API Key", value=def_key, type="password")
-    task_type = st.selectbox("โหมดการอ่าน", ["structure", "default"], format_func=lambda x: "เน้นโครงสร้างและตาราง (แนะนำ)" if x == "structure" else "ทั่วไป")
+    task_type = st.selectbox(
+        "โหมดการอ่าน",
+        ["layout", "structure", "default"],
+        format_func=lambda x: {
+            "layout": "🎨 จัดรูปแบบเหมือนต้นฉบับ (กระดาษ A4)",
+            "structure": "📊 เน้นโครงสร้างและตาราง",
+            "default": "📝 ข้อความทั่วไป"
+        }[x]
+    )
 
 up_file = st.file_uploader("เลือกไฟล์ภาพหรือ PDF", type=["png", "jpg", "jpeg", "pdf"])
 
@@ -139,7 +174,7 @@ if up_file:
     is_pdf = f_ext.lower() == ".pdf"
 
     if st.session_state.get("cur_file") != up_file.name:
-        st.session_state.update({"cur_file": up_file.name, "p_view": 1, "sel_set": {1}})
+        st.session_state.update({"cur_file": up_file.name, "p_view": 1, "sel_set": {1}, "zoom": 100})
 
     top_l, top_r = st.columns(2)
     with top_l:
@@ -170,7 +205,7 @@ if up_file:
             pages = sorted(st.session_state["sel_set"])
             if pages: st.caption(f"📌 เลือกไว้ {len(pages)} หน้า: {', '.join(map(str, pages[:15]))}{' ...' if len(pages) > 15 else ''}")
 
-#ส่วนที่ 3: ปุ่มแปลงข้อความ + ดาวน์โหลด + แสดงภาพ PDF และผลลัพธ์ตาราง (ส่วนสุดท้าย)
+# ส่วนที่ 3: ปุ่มแปลงข้อความ + ดาวน์โหลด (Word / Excel / HTML A4 / Text) + แสดงภาพและแท็บผลลัพธ์ 3 รูปแบบ
     with top_r:
         st.subheader("📝 ผลลัพธ์ข้อความ")
         if is_pdf and not pages:
@@ -191,39 +226,53 @@ if up_file:
                         bar.progress((i + 1) / len(pages))
                         if i < len(pages) - 1: time.sleep(3.5)
                     status.success("✅ แปลงข้อความเสร็จสมบูรณ์!")
-                    st.session_state.update({"raw_res": raw_res, "clean_txt": "\n\n".join(clean_list), "name": b_name})
+                    st.session_state.update({"raw_res": raw_res, "clean_txt": "\n\n".join(clean_list), "name": b_name, "mode": task_type})
                 except Exception as e: st.error(f"Error: {e}")
                 finally:
                     if os.path.exists(tmp_path): os.remove(tmp_path)
 
         if "raw_res" in st.session_state:
-            c1, c2, c3 = st.columns(3)
-            c1.download_button("📘 Word (มีตาราง)", create_docx(st.session_state["raw_res"]), f"{st.session_state['name']}.docx", use_container_width=True)
-            c2.download_button("📗 Excel (แยกช่อง)", create_excel(st.session_state["raw_res"]), f"{st.session_state['name']}.xlsx", use_container_width=True)
-            c3.download_button("📄 Text (.txt)", st.session_state["clean_txt"], f"{st.session_state['name']}.txt", use_container_width=True)
+            c1, c2, c3, c4 = st.columns(4)
+            c1.download_button("📘 Word (.docx)", create_docx(st.session_state["raw_res"]), f"{st.session_state['name']}.docx", use_container_width=True)
+            c2.download_button("📗 Excel (.xlsx)", create_excel(st.session_state["raw_res"]), f"{st.session_state['name']}.xlsx", use_container_width=True)
+            c3.download_button("🌐 หน้า A4 (.html)", render_a4_html(st.session_state["raw_res"], True), f"{st.session_state['name']}.html", mime="text/html", use_container_width=True)
+            c4.download_button("📄 Text (.txt)", st.session_state["clean_txt"], f"{st.session_state['name']}.txt", use_container_width=True)
 
     st.divider()
     view_l, view_r = st.columns(2)
     with view_l:
         if is_pdf and total > 1:
-            n1, n2, n3 = st.columns((1, 2, 1))
-            if n1.button("⬅️ ก่อนหน้า", key="prev_p", use_container_width=True, disabled=(st.session_state["p_view"] <= 1)): st.session_state["p_view"] -= 1; st.rerun()
-            st.session_state["p_view"] = n2.selectbox("ดูหน้า", all_p, key="sel_v", index=st.session_state["p_view"] - 1, format_func=lambda x: f"กำลังดู: หน้าที่ {x} / {total}", label_visibility="collapsed")
-            if n3.button("ถัดไป ➡️", key="next_p", use_container_width=True, disabled=(st.session_state["p_view"] >= total)): st.session_state["p_view"] += 1; st.rerun()
+            n1, n2, n3, z1, z2, z3, fs_col = st.columns((0.8, 2.0, 0.8, 0.7, 0.9, 0.7, 0.7))
+            n1.button("⬅️", key="prev_p", help="หน้าก่อนหน้า", use_container_width=True, disabled=(st.session_state["p_view"] <= 1), on_click=lambda: st.session_state.update({"p_view": st.session_state["p_view"] - 1}))
+            n2.selectbox("ดูหน้า", all_p, key="p_view", format_func=lambda x: f"หน้า {x}/{total}", label_visibility="collapsed")
+            n3.button("➡️", key="next_p", help="หน้าถัดไป", use_container_width=True, disabled=(st.session_state["p_view"] >= total), on_click=lambda: st.session_state.update({"p_view": st.session_state["p_view"] + 1}))
+        else:
+            _, z1, z2, z3, fs_col = st.columns((3.0, 0.7, 0.9, 0.7, 0.7))
+
+        if z1.button("➖", key="z_out", help="ย่อภาพ", use_container_width=True, disabled=(st.session_state["zoom"] <= 50)): st.session_state["zoom"] -= 25; st.rerun()
+        if z2.button(f"{st.session_state['zoom']}%", key="z_reset", help="รีเซ็ตขนาด 100%", use_container_width=True): st.session_state["zoom"] = 100; st.rerun()
+        if z3.button("➕", key="z_in", help="ขยายภาพ", use_container_width=True, disabled=(st.session_state["zoom"] >= 300)): st.session_state["zoom"] += 25; st.rerun()
 
         try:
             img_b = f_bytes if not is_pdf else get_pdf_img(f_bytes, st.session_state["p_view"])
+            if fs_col.button("⛶", key="fs_btn", help="ขยายเต็มหน้าจอ", use_container_width=True):
+                show_fullscreen_img(img_b, f"📄 {up_file.name} — หน้าที่ {st.session_state['p_view']}/{total}" if is_pdf else f"🖼️ {up_file.name}")
             b64 = base64.b64encode(img_b).decode()
-            st.markdown(f'<div style="height:650px;overflow-y:auto;border:1px solid #444;border-radius:8px;padding:8px;"><img src="data:image/png;base64,{b64}" style="width:100%;height:auto;"></div>', unsafe_allow_html=True)
+            st.markdown(f'<div style="height:650px;overflow:auto;border:1px solid #444;border-radius:8px;padding:8px;"><img src="data:image/png;base64,{b64}" style="width:{st.session_state["zoom"]}%;max-width:none;height:auto;"></div>', unsafe_allow_html=True)
         except Exception as e:
-            st.error(f"ไม่สามารถแสดงตัวอย่าง PDF ได้: {e}")
+            st.error(f"ไม่สามารถแสดงตัวอย่างภาพได้: {e}")
 
     with view_r:
         if "raw_res" in st.session_state:
-            t1, t2 = st.tabs(["👁️ ตัวอย่างตารางและเอกสาร", "📋 ข้อความล้วน (คัดลอก)"])
+            t1, t2, t3 = st.tabs(["👁️ ตัวอย่างเอกสาร / กระดาษ A4", "📋 ข้อความล้วน (คัดลอก)", "💻 โค้ดดิบ / HTML ต้นฉบับ"])
             with t1:
-                st.markdown(f'<div style="height:650px;overflow-y:auto;border:1px solid #444;border-radius:8px;padding:12px;">{render_rich_html(st.session_state["raw_res"])}</div>', unsafe_allow_html=True)
+                html_view = render_a4_html(st.session_state["raw_res"]) if st.session_state.get("mode") == "layout" else render_rich_html(st.session_state["raw_res"])
+                st.markdown(f'<div style="height:650px;overflow:auto;border:1px solid #444;border-radius:8px;padding:12px;">{html_view}</div>', unsafe_allow_html=True)
             with t2:
-                st.text_area("ข้อความ", st.session_state["clean_txt"], height=650, label_visibility="collapsed")
+                st.text_area("ข้อความล้วน", st.session_state["clean_txt"], height=650, label_visibility="collapsed")
+            with t3:
+                raw_combined = "\n\n".join(f"--- หน้าที่ {p} ---\n{txt}" if is_pdf else txt for p, txt in st.session_state["raw_res"].items())
+                st.text_area("โค้ดดิบ HTML", raw_combined, height=650, label_visibility="collapsed")
         else:
             st.markdown('<div style="height:650px;border:1px solid #444;border-radius:8px;padding:16px;color:#aaa;">👈 เลือกหน้าที่ต้องการทางด้านซ้าย แล้วกดปุ่ม <b>เริ่มแปลงข้อความ</b> ด้านบนเพื่อดูผลลัพธ์ตรงนี้</div>', unsafe_allow_html=True)
+            
