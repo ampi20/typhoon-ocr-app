@@ -175,6 +175,7 @@ if up_file:
 
     if st.session_state.get("cur_file") != up_file.name:
         st.session_state.update({"cur_file": up_file.name, "p_view": 1, "sel_set": {1}, "zoom": 100})
+    st.session_state.setdefault("zoom", 100)
 
     top_l, top_r = st.columns(2)
     with top_l:
@@ -275,4 +276,3 @@ if up_file:
                 st.text_area("โค้ดดิบ HTML", raw_combined, height=650, label_visibility="collapsed")
         else:
             st.markdown('<div style="height:650px;border:1px solid #444;border-radius:8px;padding:16px;color:#aaa;">👈 เลือกหน้าที่ต้องการทางด้านซ้าย แล้วกดปุ่ม <b>เริ่มแปลงข้อความ</b> ด้านบนเพื่อดูผลลัพธ์ตรงนี้</div>', unsafe_allow_html=True)
-            
