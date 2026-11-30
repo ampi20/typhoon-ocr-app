@@ -75,6 +75,7 @@ def create_excel(results):
 def to_clean_text(raw):
     return "\n".join(b["data"] if b["type"] == "text" else "\n".join("\t".join(r) for r in b["data"]) for b in parse_content(raw))
 
+#ส่วนที่ 2: ฟังก์ชันอ่านภาพ PDF + Chat Completions API (typhoon-ocr-preview) + ส่วนเลือกหน้า
 def parse_page_range(text, max_p):
     res = set()
     for part in text.split(","):
@@ -93,28 +94,33 @@ def get_pdf_img(pdf_bytes, page_num):
     return doc.load_page(page_num - 1).get_pixmap(dpi=150).tobytes("png")
 
 def safe_ocr(file_path, api_key, task_type="structure", page_num=1):
+    os.environ["TYPHOON_OCR_API_KEY"] = api_key
+    img_tmp_path = None
+
+    # แปลงหน้า PDF เป็นไฟล์รูปภาพ PNG ชั่วคราวด้วย fitz (ตัดปัญหาหา Poppler ไม่เจอ 100%)
+    if file_path.lower().endswith(".pdf"):
+        doc = fitz.open(file_path)
+        pix = doc.load_page(page_num - 1).get_pixmap(dpi=180)
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as img_tmp:
+            img_tmp.write(pix.tobytes("png"))
+            img_tmp_path = img_tmp.name
+        target_path = img_tmp_path
+    else:
+        target_path = file_path
+
     try:
-        return ocr_document(pdf_or_image_path=file_path, task_type=task_type, page_num=page_num)
-    except Exception as e:
-        if "escape" not in str(e).lower(): raise e
-        if file_path.lower().endswith(".pdf"):
-            doc = fitz.open(file_path)
-            img_bytes = doc.load_page(page_num - 1).get_pixmap(dpi=200).tobytes("png")
-        else:
-            with open(file_path, "rb") as f: img_bytes = f.read()
-        resp = requests.post(
-            "https://opentyphoon.ai",
-            headers={"Authorization": f"Bearer {api_key}"},
-            files={"file": ("page.png", img_bytes, "image/png")},
-            data={"model": "typhoon-ocr", "task_type": task_type, "max_tokens": "16384", "temperature": "0.1"}
-        )
-        fixed_json = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', resp.text)
-        data = json.loads(fixed_json)
-        content = data["choices"][0]["message"]["content"]
-        try:
-            inner = json.loads(re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', content))
-            return inner.get("natural_text", content)
-        except Exception: return content
+        for attempt in range(3):
+            try:
+                return ocr_document(pdf_or_image_path=target_path, task_type=task_type, page_num=1)
+            except Exception as e:
+                err_msg = str(e).lower()
+                if attempt < 2 and ("expecting value" in err_msg or "escape" in err_msg or "429" in err_msg or "timeout" in err_msg):
+                    time.sleep(5)
+                    continue
+                raise e
+    finally:
+        if img_tmp_path and os.path.exists(img_tmp_path):
+            os.remove(img_tmp_path)
 
 st.set_page_config(page_title="Typhoon OCR", page_icon="🌪️", layout="wide")
 st.title("🌪️ แอปแปลงภาพและ PDF ด้วย Typhoon OCR")
@@ -164,6 +170,7 @@ if up_file:
             pages = sorted(st.session_state["sel_set"])
             if pages: st.caption(f"📌 เลือกไว้ {len(pages)} หน้า: {', '.join(map(str, pages[:15]))}{' ...' if len(pages) > 15 else ''}")
 
+#ส่วนที่ 3: ปุ่มแปลงข้อความ + ดาวน์โหลด + แสดงภาพ PDF และผลลัพธ์ตาราง (ส่วนสุดท้าย)
     with top_r:
         st.subheader("📝 ผลลัพธ์ข้อความ")
         if is_pdf and not pages:
@@ -171,7 +178,6 @@ if up_file:
         elif st.button(f"🚀 เริ่มแปลงข้อความ ({len(pages)} หน้า)" if is_pdf else "🚀 เริ่มแปลงข้อความ", type="primary", use_container_width=True):
             if not api_key: st.error("กรุณาใส่ API Key ก่อนครับ")
             else:
-                os.environ["TYPHOON_OCR_API_KEY"] = api_key.strip()
                 with tempfile.NamedTemporaryFile(delete=False, suffix=f_ext) as tmp:
                     tmp.write(f_bytes); tmp_path = tmp.name
                 try:
@@ -189,49 +195,21 @@ if up_file:
                 except Exception as e: st.error(f"Error: {e}")
                 finally:
                     if os.path.exists(tmp_path): os.remove(tmp_path)
+
         if "raw_res" in st.session_state:
             c1, c2, c3 = st.columns(3)
             c1.download_button("📘 Word (มีตาราง)", create_docx(st.session_state["raw_res"]), f"{st.session_state['name']}.docx", use_container_width=True)
             c2.download_button("📗 Excel (แยกช่อง)", create_excel(st.session_state["raw_res"]), f"{st.session_state['name']}.xlsx", use_container_width=True)
             c3.download_button("📄 Text (.txt)", st.session_state["clean_txt"], f"{st.session_state['name']}.txt", use_container_width=True)
 
-            st.divider()
-            view_l, view_r = st.columns(2)
-            with view_l:
-                if is_pdf and total > 1:
-                    n1, n2, n3 = st.columns((1, 2, 1))
-                    if n1.button("⬅️ ก่อนหน้า", use_container_width=True, disabled=(st.session_state["p_view"] <= 1)): st.session_state["p_view"] -= 1; st.rerun()
-                    st.session_state["p_view"] = n2.selectbox("ดูหน้า", all_p, index=st.session_state["p_view"] - 1, format_func=lambda x: f"กำลังดู: หน้าที่ {x} / {total}", label_visibility="collapsed")
-                    if n3.button("ถัดไป ➡️", use_container_width=True, disabled=(st.session_state["p_view"] >= total)): st.session_state["p_view"] += 1; st.rerun()
-
-                try:
-                    img_b = f_bytes if not is_pdf else get_pdf_img(f_bytes, st.session_state["p_view"])
-                    b64 = base64.b64encode(img_b).decode()
-                    st.markdown(f'<div style="height:650px;overflow-y:auto;border:1px solid #444;border-radius:8px;padding:8px;"><img src="data:image/png;base64,{b64}" style="width:100%;height:auto;"></div>', unsafe_allow_html=True)
-                except Exception as e:
-                    st.error(f"ไม่สามารถแสดงตัวอย่าง PDF ได้: {e}")
-
-            with view_r:
-                if "raw_res" in st.session_state:
-                    t1, t2 = st.tabs(["👁️ ตัวอย่างตารางและเอกสาร", "📋 ข้อความล้วน (คัดลอก)"])
-                    with t1:
-                        st.markdown(f'<div style="height:650px;overflow-y:auto;border:1px solid #444;border-radius:8px;padding:12px;">{render_rich_html(st.session_state["raw_res"])}</div>', unsafe_allow_html=True)
-                    with t2:
-                        st.text_area("ข้อความ", st.session_state["clean_txt"], height=650, label_visibility="collapsed")
-                else:
-                    st.markdown('<div style="height:650px;border:1px solid #444;border-radius:8px;padding:16px;color:#aaa;">👈 เลือกหน้าที่ต้องการทางด้านซ้าย แล้วกดปุ่ม <b>เริ่มแปลงข้อความ</b> ด้านบนเพื่อดูผลลัพธ์ตรงนี้</div>', unsafe_allow_html=True)
     st.divider()
     view_l, view_r = st.columns(2)
     with view_l:
         if is_pdf and total > 1:
             n1, n2, n3 = st.columns((1, 2, 1))
-            if n1.button("⬅️ ก่อนหน้า", use_container_width=True, disabled=(st.session_state["p_view"] <= 1)):
-                st.session_state["p_view"] -= 1
-                st.rerun()
-            st.session_state["p_view"] = n2.selectbox("ดูหน้า", all_p, index=st.session_state["p_view"] - 1, format_func=lambda x: f"กำลังดู: หน้าที่ {x} / {total}", label_visibility="collapsed")
-            if n3.button("ถัดไป ➡️", use_container_width=True, disabled=(st.session_state["p_view"] >= total)):
-                st.session_state["p_view"] += 1
-                st.rerun()
+            if n1.button("⬅️ ก่อนหน้า", key="prev_p", use_container_width=True, disabled=(st.session_state["p_view"] <= 1)): st.session_state["p_view"] -= 1; st.rerun()
+            st.session_state["p_view"] = n2.selectbox("ดูหน้า", all_p, key="sel_v", index=st.session_state["p_view"] - 1, format_func=lambda x: f"กำลังดู: หน้าที่ {x} / {total}", label_visibility="collapsed")
+            if n3.button("ถัดไป ➡️", key="next_p", use_container_width=True, disabled=(st.session_state["p_view"] >= total)): st.session_state["p_view"] += 1; st.rerun()
 
         try:
             img_b = f_bytes if not is_pdf else get_pdf_img(f_bytes, st.session_state["p_view"])
