@@ -7,7 +7,7 @@ from pypdf import PdfReader
 from docx import Document
 from typhoon_ocr import ocr_document
 
-# ส่วนที่ 1: ไลบรารี + ฟังก์ชันสร้างหน้ากระดาษจำลอง A4 + ไฟล์ส่งออก (Word, Excel, HTML, Text)
+# ส่วนที่ 1: ไลบรารี + ฟังก์ชันจัดหน้า A4 แบบยืดหยุ่น + ไฟล์ส่งออก (Word, Excel, HTML, Text)
 def parse_content(raw_text):
     blocks = []
     for part in re.split(r'(<table.*?>.*?</table>)', raw_text, flags=re.DOTALL | re.IGNORECASE):
@@ -47,18 +47,61 @@ def render_rich_html(results):
 def render_a4_html(results, for_download=False):
     css = """<style>
     .a4-wrap{background:#e5e7eb;padding:16px;border-radius:8px}
-    .a4-page{background:#fff;color:#000;width:100%;max-width:794px;min-height:1123px;padding:48px 56px;margin:0 auto 24px auto;box-shadow:0 4px 12px rgba(0,0,0,.25);font-family:'Sarabun',sans-serif;font-size:15px;line-height:1.5;box-sizing:border-box}
-    .a4-page table{width:100%;border-collapse:collapse;margin:10px 0}
-    .a4-page td,.a4-page th{border:1px solid #222;padding:6px 8px;vertical-align:top}
-    .a4-page h1,.a4-page h2,.a4-page h3{margin:8px 0}
+    .a4-page{background:#fff;color:#000;width:100%;max-width:794px;min-height:1123px;padding:42px 48px;margin:0 auto 24px auto;box-shadow:0 4px 12px rgba(0,0,0,.25);font-family:'Sarabun',sans-serif;font-size:13.5px;line-height:1.45;box-sizing:border-box}
+    .a4-title{text-align:center;font-weight:700;font-size:15px;margin:0 0 8px 0;line-height:1.4}
+    .a4-indent{text-indent:48px;margin:0 0 12px 0;text-align:justify}
+    .a4-p{margin:0 0 6px 0}
+    .a4-page table{width:100%;border-collapse:collapse;margin:8px 0;font-size:12.5px;table-layout:auto;word-wrap:break-word}
+    .a4-page th{border:1px solid #222;padding:6px 8px;text-align:center;vertical-align:middle;font-weight:700;background:#f8fafc}
+    .a4-page td{border:1px solid #222;padding:5px 8px;vertical-align:top}
+    .a4-subhead{font-weight:700;background:#f9fafb}
     @media print{.a4-wrap{background:none;padding:0}.a4-page{box-shadow:none;margin:0;page-break-after:always}}
     </style>"""
+
     pages_out = []
     for p, raw in results.items():
-        clean_body = re.sub(r'^```html\s*|\s*```$', '', raw.strip(), flags=re.IGNORECASE)
-        if "<table" not in clean_body.lower() and "<p" not in clean_body.lower() and "<div" not in clean_body.lower():
-            clean_body = render_rich_html({p: clean_body})
-        pages_out.append(f'<div class="a4-page">{clean_body}</div>')
+        clean_raw = re.sub(r'^```html\s*|\s*```$', '', raw.strip(), flags=re.IGNORECASE)
+        blocks = parse_content(clean_raw)
+        html_parts = []
+
+        for b in blocks:
+            if b["type"] == "text":
+                for idx, line in enumerate(b["data"].split("\n")):
+                    line = line.strip()
+                    if not line: continue
+                    if line.startswith("#"):
+                        title_txt = re.sub(r'^#+\s*', '', line)
+                        html_parts.append(f'<div class="a4-title">{html.escape(title_txt)}</div>')
+                    elif idx == 0 and len(line) > 40:
+                        html_parts.append(f'<p class="a4-indent">{html.escape(line)}</p>')
+                    else:
+                        html_parts.append(f'<p class="a4-p">{html.escape(line)}</p>')
+            else:
+                rows = b["data"]
+                if not rows: continue
+                max_cols = max(len(r) for r in rows)
+                tbl_html = ["<table>"]
+                for r_idx, r in enumerate(rows):
+                    non_empty = [c for c in r if c.strip()]
+                    if r_idx == 0:
+                        cells = "".join(f"<th>{html.escape(c)}</th>" for c in r + [""] * (max_cols - len(r)))
+                        tbl_html.append(f"<tr>{cells}</tr>")
+                    elif len(non_empty) == 1 and max_cols > 1 and not non_empty[0].isdigit():
+                        indent_style = "padding-left:28px;" if r[0] == "" and len(r) > 1 else ""
+                        tbl_html.append(f"<tr><td colspan='{max_cols}' class='a4-subhead' style='{indent_style}'>{html.escape(non_empty[0])}</td></tr>")
+                    else:
+                        padded = r + [""] * (max_cols - len(r))
+                        row_cells = []
+                        for c_idx, val in enumerate(padded):
+                            is_num_col = (c_idx == 0 and len(val) <= 5) or (c_idx == max_cols - 1 and re.match(r'^[\d,\.\-\s\u0E50-\u0E59]+$', val))
+                            align = "text-align:center;" if is_num_col else ""
+                            row_cells.append(f"<td style='{align}'>{html.escape(val)}</td>")
+                        tbl_html.append(f"<tr>{''.join(row_cells)}</tr>")
+                tbl_html.append("</table>")
+                html_parts.append("".join(tbl_html))
+
+        pages_out.append(f'<div class="a4-page">{"".join(html_parts)}</div>')
+
     body_html = f'{css}<div class="a4-wrap">{"".join(pages_out)}</div>'
     if for_download:
         return f'<!DOCTYPE html><html lang="th"><head><meta charset="utf-8"><title>Typhoon OCR Layout</title><link href="https://googleapis.com" rel="stylesheet"></head><body style="margin:0;background:#e5e7eb">{body_html}</body></html>'
@@ -121,6 +164,17 @@ def show_fullscreen_img(img_bytes, title_text):
     b64_full = base64.b64encode(img_bytes).decode()
     st.markdown(f'<div style="height:78vh;overflow:auto;border:1px solid #444;border-radius:8px;padding:8px;text-align:center;"><img src="data:image/png;base64,{b64_full}" style="width:{fz}%;max-width:none;height:auto;"></div>', unsafe_allow_html=True)
 
+@st.dialog("📄 ดูผลลัพธ์เอกสารเต็มหน้าจอ", width="large")
+def show_fullscreen_doc(html_content, title_text):
+    st.caption(title_text)
+    fz = st.slider("ปรับขนาดขยาย (%)", min_value=50, max_value=300, value=100, step=25, key="fs_doc_z")
+    st.markdown(
+        f'<div style="height:78vh;overflow:auto;border:1px solid #444;border-radius:8px;padding:12px;">'
+        f'<div style="zoom:{fz}%;">{html_content}</div>'
+        f'</div>',
+        unsafe_allow_html=True
+    )
+
 def safe_ocr(file_path, api_key, task_type="structure", page_num=1):
     os.environ["TYPHOON_OCR_API_KEY"] = api_key
     img_tmp_path = None
@@ -174,14 +228,15 @@ if up_file:
     is_pdf = f_ext.lower() == ".pdf"
 
     if st.session_state.get("cur_file") != up_file.name:
-        st.session_state.update({"cur_file": up_file.name, "p_view": 1, "sel_set": {1}, "zoom": 100})
+        st.session_state.update({"cur_file": up_file.name, "p_view": 1, "sel_set": {1}, "zoom": 100, "zoom_r": 100})
     st.session_state.setdefault("zoom", 100)
+    st.session_state.setdefault("zoom_r", 100)
 
     top_l, top_r = st.columns(2)
     with top_l:
         st.subheader("📄 เอกสารต้นฉบับ")
         if not is_pdf:
-            pages = list((1,))
+            pages = [1]
         else:
             total = len(PdfReader(io.BytesIO(f_bytes)).pages)
             all_p = list(range(1, total + 1))
@@ -259,20 +314,42 @@ if up_file:
             if fs_col.button("⛶", key="fs_btn", help="ขยายเต็มหน้าจอ", use_container_width=True):
                 show_fullscreen_img(img_b, f"📄 {up_file.name} — หน้าที่ {st.session_state['p_view']}/{total}" if is_pdf else f"🖼️ {up_file.name}")
             b64 = base64.b64encode(img_b).decode()
-            st.markdown(f'<div style="height:650px;overflow:auto;border:1px solid #444;border-radius:8px;padding:8px;"><img src="data:image/png;base64,{b64}" style="width:{st.session_state["zoom"]}%;max-width:none;height:auto;"></div>', unsafe_allow_html=True)
+            st.markdown(f'<div style="height:695px;overflow:auto;border:1px solid #444;border-radius:8px;padding:8px;"><img src="data:image/png;base64,{b64}" style="width:{st.session_state["zoom"]}%;max-width:none;height:auto;"></div>', unsafe_allow_html=True)
         except Exception as e:
             st.error(f"ไม่สามารถแสดงตัวอย่างภาพได้: {e}")
 
-    with view_r:
-        if "raw_res" in st.session_state:
-            t1, t2, t3 = st.tabs(["👁️ ตัวอย่างเอกสาร / กระดาษ A4", "📋 ข้อความล้วน (คัดลอก)", "💻 โค้ดดิบ / HTML ต้นฉบับ"])
-            with t1:
+        with view_r:
+            if "raw_res" in st.session_state:
+                # แถบปุ่มซูมย่อขยายและเต็มจอสำหรับฝั่งผลลัพธ์ข้อความ
+                _, zr1, zr2, zr3, fs_r = st.columns((3.0, 0.7, 0.9, 0.7, 0.7))
+                if zr1.button("➖", key="zr_out", help="ย่อขนาดผลลัพธ์", use_container_width=True, disabled=(st.session_state["zoom_r"] <= 50)):
+                    st.session_state["zoom_r"] -= 25; st.rerun()
+                if zr2.button(f"{st.session_state['zoom_r']}%", key="zr_reset", help="รีเซ็ตขนาด 100%", use_container_width=True):
+                    st.session_state["zoom_r"] = 100; st.rerun()
+                if zr3.button("➕", key="zr_in", help="ขยายขนาดผลลัพธ์", use_container_width=True, disabled=(st.session_state["zoom_r"] >= 300)):
+                    st.session_state["zoom_r"] += 25; st.rerun()
+
                 html_view = render_a4_html(st.session_state["raw_res"]) if st.session_state.get("mode") == "layout" else render_rich_html(st.session_state["raw_res"])
-                st.markdown(f'<div style="height:650px;overflow:auto;border:1px solid #444;border-radius:8px;padding:12px;">{html_view}</div>', unsafe_allow_html=True)
-            with t2:
-                st.text_area("ข้อความล้วน", st.session_state["clean_txt"], height=650, label_visibility="collapsed")
-            with t3:
-                raw_combined = "\n\n".join(f"--- หน้าที่ {p} ---\n{txt}" if is_pdf else txt for p, txt in st.session_state["raw_res"].items())
-                st.text_area("โค้ดดิบ HTML", raw_combined, height=650, label_visibility="collapsed")
-        else:
-            st.markdown('<div style="height:650px;border:1px solid #444;border-radius:8px;padding:16px;color:#aaa;">👈 เลือกหน้าที่ต้องการทางด้านซ้าย แล้วกดปุ่ม <b>เริ่มแปลงข้อความ</b> ด้านบนเพื่อดูผลลัพธ์ตรงนี้</div>', unsafe_allow_html=True)
+                if fs_r.button("⛶", key="fs_r_btn", help="ขยายผลลัพธ์เต็มหน้าจอ", use_container_width=True):
+                    show_fullscreen_doc(html_view, f"📝 ผลลัพธ์: {st.session_state['name']}")
+
+                zr_pct = st.session_state["zoom_r"]
+                font_px = int(14 * (zr_pct / 100))
+
+                t1, t2, t3 = st.tabs(["👁️ ตัวอย่างเอกสาร / กระดาษ A4", "📋 ข้อความล้วน (คัดลอก)", "💻 โค้ดดิบ / HTML ต้นฉบับ"])
+                with t1:
+                    st.markdown(
+                    f'<div style="height:650px;overflow:auto;border:1px solid #444;border-radius:8px;padding:8px;">'
+                    f'<div style="zoom:{zr_pct}%;">{html_view}</div>'
+                    f'</div>',
+                    unsafe_allow_html=True
+                    )
+                with t2:
+                    st.markdown(f"<style>textarea[aria-label='ข้อความล้วน']{{font-size:{font_px}px !important;line-height:1.5 !important;}}</style>", unsafe_allow_html=True)
+                    st.text_area("ข้อความล้วน", st.session_state["clean_txt"], height=650, label_visibility="collapsed")
+                with t3:
+                    st.markdown(f"<style>textarea[aria-label='โค้ดดิบ HTML']{{font-size:{font_px}px !important;line-height:1.5 !important;}}</style>", unsafe_allow_html=True)
+                    raw_combined = "\n\n".join(f"--- หน้าที่ {p} ---\n{txt}" if is_pdf else txt for p, txt in st.session_state["raw_res"].items())
+                    st.text_area("โค้ดดิบ HTML", raw_combined, height=650, label_visibility="collapsed")
+            else:
+                st.markdown('<div style="height:650px;border:1px solid #444;border-radius:8px;padding:16px;color:#aaa;">👈 เลือกหน้าที่ต้องการทางด้านซ้าย แล้วกดปุ่ม <b>เริ่มแปลงข้อความ</b> ด้านบนเพื่อดูผลลัพธ์ตรงนี้</div>', unsafe_allow_html=True)
