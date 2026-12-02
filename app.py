@@ -181,7 +181,7 @@ def safe_ocr(file_path, api_key, task_type="structure", page_num=1):
     api_task = "structure" if task_type == "layout" else task_type
     if file_path.lower().endswith(".pdf"):
         doc = fitz.open(file_path)
-        pix = doc.load_page(page_num - 1).get_pixmap(dpi=180)
+        pix = doc.load_page(page_num - 1).get_pixmap(dpi=160)
         with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as img_tmp:
             img_tmp.write(pix.tobytes("png"))
             img_tmp_path = img_tmp.name
@@ -195,16 +195,22 @@ def safe_ocr(file_path, api_key, task_type="structure", page_num=1):
                 return ocr_document(pdf_or_image_path=target_path, task_type=api_task, page_num=1)
             except Exception as e:
                 err_msg = str(e).lower()
-                if attempt < 2 and ("expecting value" in err_msg or "escape" in err_msg or "429" in err_msg or "timeout" in err_msg):
-                    time.sleep(5)
-                    continue
+                # หากติด Unterminated string / JSON โดนตัดกลางคัน ให้ลองใหม่อัตโนมัติ หรือสลับไปโหมด default ในรอบสุดท้าย
+                if "unterminated" in err_msg or "json" in err_msg or "escape" in err_msg or "expecting value" in err_msg or "429" in err_msg or "timeout" in err_msg:
+                    if attempt == 0:
+                        time.sleep(3)
+                        continue
+                    elif attempt == 1:
+                        time.sleep(3)
+                        api_task = "default"
+                        continue
                 raise e
     finally:
         if img_tmp_path and os.path.exists(img_tmp_path):
             os.remove(img_tmp_path)
 
 st.set_page_config(page_title="Typhoon OCR", page_icon="🌪️", layout="wide")
-st.title("🌪️ แอปแปลงภาพและ PDF ด้วย Typhoon OCR")
+st.title("🌪️ แปลงไฟล์ภาพและ PDF เป็น TEXT ด้วย Typhoon OCR")
 
 with st.sidebar:
     try: def_key = st.secrets.get("TYPHOON_OCR_API_KEY", "")
